@@ -2,6 +2,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <set>
 #include <vector>
 
 #include <thrust/count.h>
@@ -282,6 +283,302 @@ int Octree::buildLeaves(const int max_rounds)
         }
     }
     return rounds;
+}
+
+// =========================================================================
+// Phase 3: internal nodes and links
+// =========================================================================
+
+namespace
+{
+// Node keys use the "placeholder bit" format of Warren and Salmon: a 1 bit followed by the first prefix_bits bits of
+// the key, so the key prefix of a node and its level are in one number. Level = bits / 3.
+__host__ __device__ inline uint64_t encodePlaceholder(const uint64_t key, const int prefix_bits)
+{
+    return (1ull << prefix_bits) | (key >> (3 * HILBERT_BITS - prefix_bits));
+}
+
+// The octal digit of a key at the given level (1 = first digit)
+__host__ __device__ inline int octalDigit(const uint64_t key, const int level)
+{
+    return static_cast<int>((key >> (3 * (HILBERT_BITS - level))) & 7u);
+}
+
+// Offsets {0, -1, -2, -3, 3, 2, 1, 0} for the octal digits 0..7, Eq. 10 of the paper
+__host__ __device__ inline int digitWeight(const int digit)
+{
+    return digit >= 4 ? 7 - digit : -digit;
+}
+
+__device__ inline int binaryKeyWeight(const uint64_t key, const int level)
+{
+    int weight = 0;
+    for (int l = 1; l <= level + 1; ++l)
+    {
+        weight += digitWeight(octalDigit(key, l));
+    }
+    return weight;
+}
+
+// Steps 1 and 2 of the paper: every leaf writes its own node key at [num_internal, num_nodes), and a leaf that is
+// the "left half" of an internal node writes that node's key to its slot in [0, num_internal). The slot comes from the
+// analytic mapping of Eq. 10, every internal node is written by exactly one leaf. The order is not breadth first yet.
+// node_order starts out as the identity so the sort that follows can tell where each node came from.
+__global__ void createUnsortedLayout(const uint64_t *__restrict__ leaves, const int num_internal, const int num_leaves,
+                                     uint64_t *__restrict__ node_keys, int *__restrict__ node_order)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_leaves)
+    {
+        return;
+    }
+
+    const uint64_t key = leaves[i];
+    const uint64_t range = leaves[i + 1] - key;
+    const int level = (__clzll(range - 1) - 1) / 3; // 21 - log8(range), the key has 63 bits so one leading zero
+    node_keys[i + num_internal] = encodePlaceholder(key, 3 * level);
+    node_order[i + num_internal] = i + num_internal;
+
+    if (i < num_leaves - 1)
+    {
+        // the leading bits that leaf i and its right neighbour share are the key of an internal node, if the
+        // number of them is a multiple of 3
+        const int prefix_bits = __clzll(key ^ leaves[i + 1]) - 1;
+        if (prefix_bits % 3 == 0)
+        {
+            const int slot = (i + binaryKeyWeight(key, prefix_bits / 3)) / 7;
+            node_keys[slot] = encodePlaceholder(key, prefix_bits);
+            node_order[slot] = slot;
+        }
+    }
+}
+
+// first node of every level, the entry after the last level is the number of nodes
+__global__ void computeLevelRange(const uint64_t *__restrict__ node_keys, const int num_nodes,
+                                  int *__restrict__ level_range)
+{
+    const int level = threadIdx.x;
+    if (level > OCTREE_MAX_LEVEL + 1)
+    {
+        return;
+    }
+    level_range[level] = (level == OCTREE_MAX_LEVEL + 1)
+                             ? num_nodes
+                             : static_cast<int>(lowerBoundKey(node_keys, num_nodes, 1ull << (3 * level)));
+}
+
+// Step 5: node_keys is sorted, so the first child of an internal node (its key with one more octal digit, 0) is found
+// by a binary search inside the next level. node_order is still the order from before the sort: a value below
+// num_internal means the node is internal.
+__global__ void linkNodes(const uint64_t *__restrict__ node_keys, const int *__restrict__ node_order,
+                          const int num_internal, const int num_nodes, const int *__restrict__ level_range,
+                          int *__restrict__ child_offsets, int *__restrict__ parents)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_nodes || node_order[i] >= num_internal)
+    {
+        return; // not a node, or a leaf
+    }
+
+    const uint64_t prefix = node_keys[i];
+    const int level = (63 - __clzll(prefix)) / 3; // the position of the placeholder bit is the number of key bits
+    const uint64_t child_prefix = prefix << 3;
+    const int begin = level_range[level + 1];
+    const int end = level_range[level + 2];
+    const int child = begin + static_cast<int>(lowerBoundKey(node_keys + begin, end - begin, child_prefix));
+    if (child < end && node_keys[child] == child_prefix)
+    {
+        child_offsets[i] = child;
+        parents[(child - 1) / 8] = i;
+    }
+}
+
+// The old position of a node tells whether it was an internal node (below num_internal) or which leaf it is
+__global__ void finishNodeToLeaf(int *__restrict__ node_order, const int num_internal, const int num_nodes)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < num_nodes)
+    {
+        const int old = node_order[i];
+        node_order[i] = old >= num_internal ? old - num_internal : -1;
+    }
+}
+} // namespace
+
+void Octree::buildInternalNodes()
+{
+    NVTX_RANGE("Octree internal nodes");
+    const int num_leaves = static_cast<int>(numLeaves());
+    const int num_internal = (num_leaves - 1) / 7; // every internal node has exactly 8 children
+    const int num_nodes = num_leaves + num_internal;
+
+    _node_keys.resize(num_nodes);
+    _node_to_leaf.resize(num_nodes); // holds the node order until the end
+    _child_offsets.assign(num_nodes, 0);
+    _parents.assign(std::max(1, (num_nodes - 1) / 8), 0);
+    _level_range.resize(OCTREE_MAX_LEVEL + 2);
+
+    uint64_t *keys = thrust::raw_pointer_cast(_node_keys.data());
+    int *order = thrust::raw_pointer_cast(_node_to_leaf.data());
+    const int grid = (num_nodes - 1) / block_size + 1;
+
+    // 1 + 2: node keys, internal ones in [0, num_internal) and leaves in [num_internal, num_nodes)
+    createUnsortedLayout<<<(num_leaves - 1) / block_size + 1, block_size>>>(leaves(), num_internal, num_leaves, keys,
+                                                                            order);
+    CHECK_KERNEL();
+
+    // 3: sorting the placeholder bit keys gives breadth first order, since a longer prefix is a larger number
+    thrust::sort_by_key(thrust::device, _node_keys.begin(), _node_keys.end(), _node_to_leaf.begin());
+
+    // 4: level offsets
+    computeLevelRange<<<1, 32>>>(keys, num_nodes, thrust::raw_pointer_cast(_level_range.data()));
+    CHECK_KERNEL();
+
+    // 5: children and parents
+    if (num_internal > 0)
+    {
+        linkNodes<<<grid, block_size>>>(keys, order, num_internal, num_nodes,
+                                        thrust::raw_pointer_cast(_level_range.data()),
+                                        thrust::raw_pointer_cast(_child_offsets.data()),
+                                        thrust::raw_pointer_cast(_parents.data()));
+        CHECK_KERNEL();
+    }
+
+    finishNodeToLeaf<<<grid, block_size>>>(order, num_internal, num_nodes);
+    CHECK_KERNEL();
+}
+
+// =========================================================================
+// TEMPORARY debug check of phase 3, remove once the whole octree is validated
+// =========================================================================
+
+bool Octree::validateInternalNodes() const
+{
+    const unsigned int n_leaves = numLeaves();
+    const unsigned int n_nodes = numNodes();
+    unsigned int errors = 0;
+    if ((n_leaves - 1) % 7 != 0 || n_nodes != n_leaves + (n_leaves - 1) / 7)
+    {
+        printf("Octree node check: %u leaves cannot form a tree with 8 children per node\n", n_leaves);
+        return false;
+    }
+
+    std::vector<uint64_t> leaves_h(n_leaves + 1), keys(n_nodes);
+    std::vector<int> child(n_nodes), parent(_parents.size()), level_range(_level_range.size()), to_leaf(n_nodes);
+    thrust::copy(_leaves.begin(), _leaves.end(), leaves_h.begin());
+    thrust::copy(_node_keys.begin(), _node_keys.end(), keys.begin());
+    thrust::copy(_child_offsets.begin(), _child_offsets.end(), child.begin());
+    thrust::copy(_parents.begin(), _parents.end(), parent.begin());
+    thrust::copy(_level_range.begin(), _level_range.end(), level_range.begin());
+    thrust::copy(_node_to_leaf.begin(), _node_to_leaf.end(), to_leaf.begin());
+
+    // the internal nodes have to be exactly the ancestors of the leaves, computed here the slow way
+    std::set<uint64_t> ancestors;
+    for (unsigned int i = 0; i < n_leaves; ++i)
+    {
+        uint64_t r = leaves_h[i + 1] - leaves_h[i];
+        int level = OCTREE_MAX_LEVEL;
+        while (r > 1)
+        {
+            r >>= 3;
+            --level;
+        }
+        for (int l = 0; l < level; ++l)
+        {
+            ancestors.insert(encodePlaceholder(leaves_h[i], 3 * l));
+        }
+    }
+
+    unsigned int internal_seen = 0;
+    std::vector<char> leaf_seen(n_leaves, 0);
+    for (unsigned int i = 0; i < n_nodes; ++i)
+    {
+        if (i > 0 && keys[i - 1] >= keys[i])
+        {
+            ++errors; // not strictly ascending, so not breadth first
+        }
+        if (keys[i] == 0)
+        {
+            ++errors;
+            continue;
+        }
+        int bits = 0;
+        while ((keys[i] >> (bits + 1)) != 0)
+        {
+            ++bits; // position of the placeholder bit
+        }
+        const int level = bits / 3;
+        if (bits % 3 != 0 || level > OCTREE_MAX_LEVEL)
+        {
+            ++errors;
+            continue;
+        }
+        if (static_cast<int>(i) < level_range[level] || static_cast<int>(i) >= level_range[level + 1])
+        {
+            ++errors; // outside the range of its level
+        }
+
+        if (child[i] == 0)
+        {
+            // leaf: its key has to be the key of exactly one leaf
+            const int leaf = to_leaf[i];
+            if (leaf < 0 || leaf >= static_cast<int>(n_leaves) || leaf_seen[leaf])
+            {
+                ++errors;
+                continue;
+            }
+            leaf_seen[leaf] = 1;
+            const uint64_t range = leaves_h[leaf + 1] - leaves_h[leaf];
+            if (keys[i] != encodePlaceholder(leaves_h[leaf], 3 * level) || range != (1ull << (3 * (OCTREE_MAX_LEVEL - level))))
+            {
+                ++errors;
+            }
+        }
+        else
+        {
+            ++internal_seen;
+            const int c = child[i];
+            if (to_leaf[i] != -1 || c < 1 || c + 8 > static_cast<int>(n_nodes) || ((c - 1) % 8) != 0)
+            {
+                ++errors;
+                continue;
+            }
+            for (int s = 0; s < 8; ++s)
+            {
+                if (keys[c + s] != (keys[i] << 3) + s)
+                {
+                    ++errors; // not the 8 children of this node
+                }
+            }
+            if (parent[(c - 1) / 8] != static_cast<int>(i))
+            {
+                ++errors;
+            }
+            if (ancestors.count(keys[i]) == 0)
+            {
+                ++errors; // an internal node that is no leaf's ancestor
+            }
+        }
+    }
+    if (internal_seen != n_nodes - n_leaves || internal_seen != ancestors.size())
+    {
+        ++errors;
+    }
+    if (n_nodes > 0 && keys[0] != 1)
+    {
+        ++errors; // node 0 is the root
+    }
+    printf("Octree node check: %u nodes (%u internal, %u leaves), %u levels, %u errors\n", n_nodes,
+           n_nodes - n_leaves, n_leaves, [&] {
+               unsigned int levels = 0;
+               while (levels < level_range.size() - 1 && level_range[levels + 1] > level_range[levels])
+               {
+                   ++levels;
+               }
+               return levels;
+           }(),
+           errors);
+    return errors == 0;
 }
 
 // =========================================================================

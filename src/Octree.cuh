@@ -13,7 +13,7 @@
 // Octree for particle neighbor search, after "Cornerstone: Octree Construction Algorithms for Scalable Particle
 // Simulations" (Keller et al., PASC '23) and github.com/sekelle/octree-miniapp.
 //
-// Construction (one phase per step, phases 1 and 2 are implemented so far):
+// Construction (one phase per step, phases 1 to 3 are implemented so far):
 //   1. Hilbert keys of the particles, sorted, positions reordered into key order        <- sortParticles()
 //   2. Leaf array ("cornerstone array"): histogram of the keys, split/merge by N_crit, repeat until converged
 //   3. Internal nodes: node keys, level offsets, child offsets, parents
@@ -29,6 +29,8 @@ struct OctreeBox
 
 // Size of the whole key space, 8^21 = 2^63. The root node covers the key range [0, OCTREE_ROOT_RANGE).
 constexpr uint64_t OCTREE_ROOT_RANGE = 1ull << (3 * HILBERT_BITS);
+// Level of the finest cells, the root is level 0
+constexpr int OCTREE_MAX_LEVEL = HILBERT_BITS;
 
 class Octree
 {
@@ -69,6 +71,32 @@ public:
     // power of 8 ranges, the counts are right, no leaf is too full and no 8 siblings could be merged.
     bool validateLeaves() const;
 
+    // Phase 3. Builds the internal nodes on top of the leaves and links parents with children (sec. 5 of the paper).
+    // Call after buildLeaves() whenever the leaves changed. Every internal node has exactly 8 children, so there are
+    // numLeaves() + (numLeaves() - 1) / 7 nodes in total. They are numbered level by level (breadth first), inside a
+    // level in key order, so the 8 children of a node are next to each other and the root is node 0.
+    //   nodeKeys()[i]      key of node i in "placeholder bit" format: a 1 bit followed by the octal digits of the
+    //                      node's key prefix, so 1 is the root, 10 .. 17 (octal) are its children, and so on
+    //   childOffsets()[i]  index of the first child of node i, its children are childOffsets()[i] + 0 .. 7.
+    //                      0 marks a leaf (the root is never a child, so 0 is free to mean "none")
+    //   parents()[(i-1)/8] parent of node i, stored once per group of 8 siblings (i >= 1)
+    //   levelRange()[l]    index of the first node of level l, levelRange()[l+1] is the end of level l. Has
+    //                      OCTREE_MAX_LEVEL + 2 entries, levels past the deepest one are empty.
+    //   nodeToLeaf()[i]    for a leaf node the index of the leaf in leaves() / counts(), -1 for internal nodes
+    void buildInternalNodes();
+
+    unsigned int numNodes() const { return static_cast<unsigned int>(_node_keys.size()); }
+    unsigned int numInternalNodes() const { return numNodes() - numLeaves(); }
+    const uint64_t *nodeKeys() const { return thrust::raw_pointer_cast(_node_keys.data()); }
+    const int *childOffsets() const { return thrust::raw_pointer_cast(_child_offsets.data()); }
+    const int *parents() const { return thrust::raw_pointer_cast(_parents.data()); }
+    const int *levelRange() const { return thrust::raw_pointer_cast(_level_range.data()); }
+    const int *nodeToLeaf() const { return thrust::raw_pointer_cast(_node_to_leaf.data()); }
+
+    // TEMPORARY debug check of phase 3 (slow, copies to the host): the internal nodes are exactly the ancestors of
+    // the leaves, the nodes are in breadth first order, and every link between parents and children is consistent.
+    bool validateInternalNodes() const;
+
     const OctreeBox &box() const { return _box; }
     unsigned int numParticles() const { return _num_particles; }
     const uint64_t *sortedKeys() const { return _keys.addr(); }
@@ -93,6 +121,13 @@ private:
     thrust::device_vector<uint64_t> _leaves_tmp; // the rebuilt array, swapped with _leaves after every round
     thrust::device_vector<unsigned int> _counts; // particles per leaf
     thrust::device_vector<int> _ops;             // 0 merge, 1 keep, 8 split, then its exclusive prefix sum
+
+    // Phase 3, one entry per node unless noted
+    thrust::device_vector<uint64_t> _node_keys;
+    thrust::device_vector<int> _child_offsets;
+    thrust::device_vector<int> _parents;     // (numNodes - 1) / 8 entries, at least 1
+    thrust::device_vector<int> _level_range; // OCTREE_MAX_LEVEL + 2 entries
+    thrust::device_vector<int> _node_to_leaf;
 };
 
 #endif // OCTREE_CUH
