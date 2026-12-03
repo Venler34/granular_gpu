@@ -1,10 +1,12 @@
 #pragma once
 #include "GranularParticles.hpp"
 #include "KD_Tree.cuh"
+#include "Octree.cuh"
 #include <thrust/execution_policy.h>
 #include <thrust/reduce.h>
 #include <thrust/sort.h>
 #include <thrust/transform.h>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -20,7 +22,8 @@ public:
         _buffer_merge(particles->size()),
         _buffer_merge_velocity(particles->size()),
         _buffer_merge_count(particles->size()),
-        _buffer_merge_lock(particles->size()), _kd_tree(particles->size()) {
+        _buffer_merge_lock(particles->size()), _kd_tree(particles->size()),
+        _octree(particles->size()) {
 
     thrust::device_ptr<int> thrust_remove =
         thrust::device_pointer_cast(_buffer_remove.addr());
@@ -139,6 +142,10 @@ private:
   DArray<int> _buffer_merge_count;
   DArray<int> _buffer_merge_lock;
   KDTree _kd_tree;
+  Octree _octree;
+  // TEMPORARY: runs the octree construction and its debug checks every project() call. Set OCTREE_DEBUG=1 in the
+  // environment to enable, off by default.
+  bool _octree_debug = std::getenv("OCTREE_DEBUG") != nullptr;
   bool _use_kd_tree = false;
   bool _kd_verify = false;
   int _kd_verify_step = 0; // counts project() calls, the check only runs on some of them

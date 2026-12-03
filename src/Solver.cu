@@ -548,6 +548,13 @@ void Solver::project(std::shared_ptr<GranularParticles> &particles,
     }
   }
 
+  // TEMPORARY: octree construction with its debug checks, see _octree_debug
+  if (_octree_debug) {
+    NVTX_RANGE("Octree build (debug)");
+    _octree.sortParticles(_pos_t.addr(), num);
+    _octree.validateSort(_pos_t.addr());
+  }
+
   // One evaluation of the position corrections, with the grid or with the tree
   auto compute_corrections = [&]() {
     if (_use_kd_tree) {
