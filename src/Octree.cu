@@ -449,6 +449,162 @@ void Octree::buildInternalNodes()
 }
 
 // =========================================================================
+// Phase 4: node boxes and the particle range of every leaf
+// =========================================================================
+
+namespace
+{
+// The box of a node is the cube of grid cells whose keys start with the node's key prefix. Decoding the first key of
+// the node gives one corner cell of that cube, and rounding its coordinates down to a multiple of the cube's edge
+// (in cells, a power of 2) gives the origin, since the cubes of a hierarchical curve are aligned.
+__global__ void computeNodeBoxes(const uint64_t *__restrict__ node_keys, const int num_nodes, const OctreeBox box,
+                                 float3 *__restrict__ centers, float *__restrict__ half_sizes)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_nodes)
+    {
+        return;
+    }
+
+    const uint64_t prefix = node_keys[i];
+    const int bits = 63 - __clzll(prefix);
+    const int level = bits / 3;
+    const uint64_t first_key = (prefix ^ (1ull << bits)) << (3 * HILBERT_BITS - bits);
+
+    uint32_t cx, cy, cz;
+    hilbertDecode(first_key, cx, cy, cz);
+    const uint32_t span = 1u << (HILBERT_BITS - level); // edge of the node in cells
+    const uint32_t mask = ~(span - 1);
+
+    const float cell = box.size / static_cast<float>(1u << HILBERT_BITS);
+    const float half = 0.5f * span * cell;
+    centers[i] = make_float3(box.min_corner.x + (cx & mask) * cell + half, box.min_corner.y + (cy & mask) * cell + half,
+                             box.min_corner.z + (cz & mask) * cell + half);
+    half_sizes[i] = half + cell; // padding of one finest cell, see Octree::buildNodeGeometry
+}
+} // namespace
+
+void Octree::buildNodeGeometry()
+{
+    NVTX_RANGE("Octree node geometry");
+    const int num_nodes = static_cast<int>(numNodes());
+    const unsigned int n = numLeaves();
+
+    _node_center.resize(num_nodes);
+    _node_half.resize(num_nodes);
+    computeNodeBoxes<<<(num_nodes - 1) / block_size + 1, block_size>>>(
+        nodeKeys(), num_nodes, _box, thrust::raw_pointer_cast(_node_center.data()),
+        thrust::raw_pointer_cast(_node_half.data()));
+    CHECK_KERNEL();
+
+    // first particle of every leaf: exclusive prefix sum of the counts, with the total at the end
+    _layout.resize(n + 1);
+    thrust::copy(_counts.begin(), _counts.begin() + n, _layout.begin());
+    _layout[n] = 0;
+    thrust::exclusive_scan(thrust::device, _layout.begin(), _layout.end(), _layout.begin());
+}
+
+// =========================================================================
+// TEMPORARY debug check of phase 4, remove once the whole octree is validated
+// =========================================================================
+
+bool Octree::validateNodeGeometry() const
+{
+    const unsigned int n_leaves = numLeaves();
+    const unsigned int n_nodes = numNodes();
+    const unsigned int n_particles = _num_particles;
+    unsigned int errors = 0;
+
+    std::vector<uint64_t> leaves_h(n_leaves + 1), node_keys(n_nodes), keys(n_particles);
+    std::vector<unsigned int> counts_h(n_leaves), layout_h(n_leaves + 1);
+    std::vector<int> child(n_nodes), to_leaf(n_nodes);
+    std::vector<float3> centers(n_nodes), pos(n_particles);
+    std::vector<float> half(n_nodes);
+    thrust::copy(_leaves.begin(), _leaves.end(), leaves_h.begin());
+    thrust::copy(_node_keys.begin(), _node_keys.end(), node_keys.begin());
+    thrust::copy(_counts.begin(), _counts.begin() + n_leaves, counts_h.begin());
+    thrust::copy(_layout.begin(), _layout.end(), layout_h.begin());
+    thrust::copy(_child_offsets.begin(), _child_offsets.end(), child.begin());
+    thrust::copy(_node_to_leaf.begin(), _node_to_leaf.end(), to_leaf.begin());
+    thrust::copy(_node_center.begin(), _node_center.end(), centers.begin());
+    thrust::copy(_node_half.begin(), _node_half.end(), half.begin());
+    if (n_particles > 0)
+    {
+        CUDA_CALL(cudaMemcpy(keys.data(), _keys.addr(), n_particles * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        CUDA_CALL(cudaMemcpy(pos.data(), _sorted_pos.addr(), n_particles * sizeof(float3), cudaMemcpyDeviceToHost));
+    }
+
+    // layout
+    if (layout_h[0] != 0 || layout_h[n_leaves] != n_particles)
+    {
+        ++errors;
+    }
+    for (unsigned int l = 0; l < n_leaves; ++l)
+    {
+        if (layout_h[l + 1] - layout_h[l] != counts_h[l])
+        {
+            ++errors;
+        }
+    }
+
+    const float cell = _box.size / static_cast<float>(1u << HILBERT_BITS);
+    for (unsigned int i = 0; i < n_nodes; ++i)
+    {
+        int bits = 0;
+        while ((node_keys[i] >> (bits + 1)) != 0)
+        {
+            ++bits;
+        }
+        const int level = bits / 3;
+
+        // size: a cube with the edge of its level, plus the padding
+        const float expected_half = 0.5f * _box.size / static_cast<float>(1u << level) + cell;
+        if (std::fabs(half[i] - expected_half) > 1e-4f * expected_half)
+        {
+            ++errors;
+        }
+
+        if (child[i] == 0)
+        {
+            // leaf: its particles are inside its box and inside its key range
+            const int leaf = to_leaf[i];
+            if (leaf < 0)
+            {
+                ++errors;
+                continue;
+            }
+            for (unsigned int j = layout_h[leaf]; j < layout_h[leaf + 1]; ++j)
+            {
+                if (keys[j] < leaves_h[leaf] || keys[j] >= leaves_h[leaf + 1] ||
+                    std::fabs(pos[j].x - centers[i].x) > half[i] || std::fabs(pos[j].y - centers[i].y) > half[i] ||
+                    std::fabs(pos[j].z - centers[i].z) > half[i])
+                {
+                    ++errors;
+                }
+            }
+        }
+        else
+        {
+            // internal node: its 8 children have half its (unpadded) edge, and lie inside it
+            for (int s = 0; s < 8; ++s)
+            {
+                const int c = child[i] + s;
+                const float slack = 4.0f * cell + 1e-5f * half[i];
+                if (std::fabs(centers[c].x - centers[i].x) > half[i] - half[c] + slack ||
+                    std::fabs(centers[c].y - centers[i].y) > half[i] - half[c] + slack ||
+                    std::fabs(centers[c].z - centers[i].z) > half[i] - half[c] + slack)
+                {
+                    ++errors;
+                }
+            }
+        }
+    }
+    printf("Octree geometry check: %u nodes, %u particles, box edge %g, %u errors\n", n_nodes, n_particles, _box.size,
+           errors);
+    return errors == 0;
+}
+
+// =========================================================================
 // TEMPORARY debug check of phase 3, remove once the whole octree is validated
 // =========================================================================
 

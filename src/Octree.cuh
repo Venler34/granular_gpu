@@ -13,7 +13,7 @@
 // Octree for particle neighbor search, after "Cornerstone: Octree Construction Algorithms for Scalable Particle
 // Simulations" (Keller et al., PASC '23) and github.com/sekelle/octree-miniapp.
 //
-// Construction (one phase per step, phases 1 to 3 are implemented so far):
+// Construction (one phase per step, phases 1 to 4 are implemented so far):
 //   1. Hilbert keys of the particles, sorted, positions reordered into key order        <- sortParticles()
 //   2. Leaf array ("cornerstone array"): histogram of the keys, split/merge by N_crit, repeat until converged
 //   3. Internal nodes: node keys, level offsets, child offsets, parents
@@ -97,6 +97,24 @@ public:
     // the leaves, the nodes are in breadth first order, and every link between parents and children is consistent.
     bool validateInternalNodes() const;
 
+    // Phase 4. The geometry a query needs. Call after buildInternalNodes() (which needs the converged leaves, so also
+    // after the last buildLeaves()).
+    //   nodeCenters()[i]    center of the box of node i, in the coordinates of the particles
+    //   nodeHalfSizes()[i]  half the edge length of that cube
+    //   layout()[l]         index in sortedPos() of the first particle of leaf l (not node: use nodeToLeaf()), the
+    //                       particles of leaf l are layout()[l] .. layout()[l + 1] - 1. numLeaves() + 1 entries.
+    // The boxes are padded by one cell of the finest grid on every side, so a particle whose key was rounded into the
+    // neighboring cell by the float arithmetic of sortParticles() is still inside the box of its leaf.
+    void buildNodeGeometry();
+
+    const float3 *nodeCenters() const { return thrust::raw_pointer_cast(_node_center.data()); }
+    const float *nodeHalfSizes() const { return thrust::raw_pointer_cast(_node_half.data()); }
+    const unsigned int *layout() const { return thrust::raw_pointer_cast(_layout.data()); }
+
+    // TEMPORARY debug check of phase 4 (slow, copies to the host): the layout matches the counts, the particles of
+    // every leaf are inside its box and inside its key range, and the boxes of children are inside their parent's.
+    bool validateNodeGeometry() const;
+
     const OctreeBox &box() const { return _box; }
     unsigned int numParticles() const { return _num_particles; }
     const uint64_t *sortedKeys() const { return _keys.addr(); }
@@ -128,6 +146,11 @@ private:
     thrust::device_vector<int> _parents;     // (numNodes - 1) / 8 entries, at least 1
     thrust::device_vector<int> _level_range; // OCTREE_MAX_LEVEL + 2 entries
     thrust::device_vector<int> _node_to_leaf;
+
+    // Phase 4
+    thrust::device_vector<float3> _node_center;
+    thrust::device_vector<float> _node_half;
+    thrust::device_vector<unsigned int> _layout; // numLeaves() + 1 entries
 };
 
 #endif // OCTREE_CUH
