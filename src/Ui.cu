@@ -152,6 +152,20 @@ void interactionSection(App &app) {
     solver.set_kd_verify(verify_kd);
     help("Compares the contacts found through the tree with brute force and "
          "prints the result to the terminal every step.");
+
+    bool use_octree = solver.get_use_octree();
+    if (ImGui::Checkbox("Octree neighbors", &use_octree))
+      solver.set_use_octree(use_octree);
+    help("Finds the granular contacts with an octree on a Hilbert curve "
+         "instead of the grid. Boundary particles still use the grid. "
+         "Replaces the KD-tree when both are selected.");
+
+    static bool verify_octree = false;
+    if (use_octree)
+      ImGui::Checkbox("Check octree (slow)", &verify_octree);
+    solver.set_octree_verify(verify_octree);
+    help("Compares the contacts found through the octree with brute force and "
+         "prints the result to the terminal every few steps.");
   }
 
   if (app.config.scene == SceneType::Excavator && app.scene.has_obj) {

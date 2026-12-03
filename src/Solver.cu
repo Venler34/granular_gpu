@@ -495,6 +495,126 @@ void Solver::check_kd_neighbors(const KDTreeView &tree, const float3 *pos,
          when, host[0], sampled, host[1], host[2]);
 }
 
+// Same as compute_delta_pos_kd, but the granular neighbors come from the octree. The margin octree_skin works as the
+// margin kd_skin of the KD-tree: the octree was built over the positions at the start of project().
+__global__ void compute_delta_pos_octree(
+    float3 *delta_pos, int *n, float3 *pos_granular, float3 *pos_boundary,
+    float *mass_granular, const int num, int *cell_start_boundary,
+    const int3 cell_size, const float cell_length, const int density,
+    float *scaled_mass, const OctreeView tree, const float r_max,
+    const float octree_skin) {
+
+  const unsigned int i = __mul24(blockIdx.x, blockDim.x) + threadIdx.x;
+
+  // out of bounds
+  if (i >= num)
+    return;
+  float3 dp = make_float3(0.0f);
+
+  // Boundary particles: 27 neighboring cells of the grid, as in compute_delta_pos
+  for (auto m = 0; m < 27; ++m) {
+    const auto cellID = particlePos2cellIdx(
+        make_int3(pos_granular[i] / cell_length) +
+            make_int3(m / 9 - 1, (m % 9) / 3 - 1, m % 3 - 1),
+        cell_size);
+    if (cellID == (cell_size.x * cell_size.y * cell_size.z))
+      continue;
+
+    boundary_constraint(dp, n[i], i, pos_granular[i], pos_boundary,
+                        mass_granular, cell_start_boundary[cellID],
+                        cell_start_boundary[cellID + 1], density, scaled_mass);
+  }
+
+  // Granular particles: every particle in a leaf that the octree query reaches
+  const float3 pos_i = pos_granular[i];
+  const float r_i = cbrtf((3 * mass_granular[i]) / (4 * pi * density));
+  const float reach = (r_i + r_max) * KD_CONTACT_SLACK;
+  octreeRadiusQuery(tree, pos_i, reach + octree_skin, [&](const int j) {
+    const float3 d = pos_i - pos_granular[j];
+    if (dot(d, d) > reach * reach)
+      return;
+    particles_constraint(dp, n[i], i, pos_granular, mass_granular, j, j + 1,
+                         density, n, delta_pos, scaled_mass);
+  });
+
+  delta_pos[i] = dp;
+  return;
+}
+
+// Debug check for the octree neighbors, same as kd_verify_contacts.
+// counters = {particles where the counts differ, brute force total, octree total}
+__global__ void octree_verify_contacts(const float3 *pos, const float *mass,
+                                       const int num, const int stride,
+                                       const int density,
+                                       const OctreeView tree,
+                                       const float r_max,
+                                       const float octree_skin,
+                                       int *counters) {
+  const int i = (__mul24(blockIdx.x, blockDim.x) + threadIdx.x) * stride;
+  if (i >= num)
+    return;
+
+  const float3 pos_i = pos[i];
+  const float r_i = cbrtf((3 * mass[i]) / (4 * pi * density));
+
+  int brute_force = 0;
+  for (int j = 0; j < num; j++) {
+    if (j == i)
+      continue;
+    const float r_j = cbrtf((3 * mass[j]) / (4 * pi * density));
+    const float dis = norm3df(pos_i.x - pos[j].x, pos_i.y - pos[j].y,
+                              pos_i.z - pos[j].z);
+    if ((r_i + r_j) - dis >= 0.0f)
+      brute_force++;
+  }
+
+  int through_tree = 0;
+  const float reach = (r_i + r_max) * KD_CONTACT_SLACK;
+  octreeRadiusQuery(tree, pos_i, reach + octree_skin, [&](const int j) {
+    if (j == i)
+      return;
+    const float3 d = pos_i - pos[j];
+    if (dot(d, d) > reach * reach)
+      return;
+    const float r_j = cbrtf((3 * mass[j]) / (4 * pi * density));
+    const float dis = norm3df(pos_i.x - pos[j].x, pos_i.y - pos[j].y,
+                              pos_i.z - pos[j].z);
+    if ((r_i + r_j) - dis >= 0.0f)
+      through_tree++;
+  });
+
+  atomicAdd(&counters[1], brute_force);
+  atomicAdd(&counters[2], through_tree);
+  if (brute_force != through_tree)
+    atomicAdd(&counters[0], 1);
+}
+
+void Solver::check_octree_neighbors(const OctreeView &tree, const float3 *pos,
+                                    const float *mass, int num, int density,
+                                    float r_max, float skin,
+                                    const char *when) {
+  if (num <= 0)
+    return;
+
+  const int max_samples =
+      static_cast<int>(std::max(1LL, std::min(1024LL, KD_VERIFY_MAX_WORK / num)));
+  const int stride = std::max(1, num / max_samples);
+  const int sampled = (num - 1) / stride + 1;
+
+  DArray<int> counters(3); // zero initialized
+  octree_verify_contacts<<<(sampled - 1) / block_size + 1, block_size>>>(
+      pos, mass, num, stride, density, tree, r_max, skin, counters.addr());
+  CHECK_KERNEL();
+  CUDA_CALL(cudaDeviceSynchronize());
+
+  int host[3];
+  CUDA_CALL(cudaMemcpy(host, counters.addr(), sizeof(host),
+                       cudaMemcpyDeviceToHost));
+  printf("Octree check (%s): %d of %d sampled particles differ, %d contacts "
+         "by brute force, %d through the octree\n",
+         when, host[0], sampled, host[1], host[2]);
+}
+
 struct change_position_functor {
 
   change_position_functor() {}
@@ -548,19 +668,56 @@ void Solver::project(std::shared_ptr<GranularParticles> &particles,
     }
   }
 
-  // TEMPORARY: octree construction with its debug checks, see _octree_debug
-  if (_octree_debug) {
-    NVTX_RANGE("Octree build (debug)");
+  // Octree over the predicted positions, built once and used by every iteration below. Also built (and checked
+  // phase by phase) when OCTREE_DEBUG is set, see _octree_debug.
+  const bool octree_check =
+      _use_octree && _octree_verify && (_kd_verify_step++ % KD_VERIFY_INTERVAL == 0);
+  OctreeView octree_view{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0};
+  float octree_r_max = 0.0f;
+  float octree_skin = 0.0f;
+  if (_use_octree || _octree_debug) {
+    NVTX_RANGE("Octree build + view");
     _octree.sortParticles(_pos_t.addr(), num);
-    _octree.validateSort(_pos_t.addr());
     const int octree_rounds = _octree.buildLeaves();
-    printf("Octree: %d rounds, %u leaves\n", octree_rounds, _octree.numLeaves());
-    _octree.validateLeaves();
+    _octree.buildInternalNodes();
+    _octree.buildNodeGeometry();
+    octree_view = _octree.view();
+
+    if (_octree_debug) {
+      _octree.validateSort(_pos_t.addr());
+      printf("Octree: %d rounds, %u leaves\n", octree_rounds,
+             _octree.numLeaves());
+      _octree.validateLeaves();
+      _octree.validateInternalNodes();
+      _octree.validateNodeGeometry();
+    }
+
+    // Largest particle radius, as for the KD-tree
+    const float max_mass =
+        thrust::reduce(thrust::device, particles->get_mass_ptr(),
+                       particles->get_mass_ptr() + num, 0.0f,
+                       thrust::maximum<float>());
+    octree_r_max = cbrtf((3.0f * max_mass) /
+                         (4.0f * 3.14159265358979f * static_cast<int>(density)));
+    octree_skin = _kd_skin_factor * octree_r_max;
+
+    if (octree_check) {
+      check_octree_neighbors(octree_view, _pos_t.addr(),
+                             particles->get_mass_ptr(), num, density,
+                             octree_r_max, octree_skin, "after build");
+    }
   }
 
   // One evaluation of the position corrections, with the grid or with the tree
   auto compute_corrections = [&]() {
-    if (_use_kd_tree) {
+    if (_use_octree) {
+      compute_delta_pos_octree<<<(num - 1) / block_size + 1, block_size>>>(
+          _buffer_float3.addr(), _num_constraints.addr(), _pos_t.addr(),
+          boundaries->get_pos_ptr(), particles->get_mass_ptr(), num,
+          cell_start_boundary.addr(), cell_size, cell_length, density,
+          particles->get_scaled_mass_ptr(), octree_view, octree_r_max,
+          octree_skin);
+    } else if (_use_kd_tree) {
       compute_delta_pos_kd<<<(num - 1) / block_size + 1, block_size>>>(
           _buffer_float3.addr(), _num_constraints.addr(), _pos_t.addr(),
           boundaries->get_pos_ptr(), particles->get_mass_ptr(), num,
@@ -650,6 +807,12 @@ void Solver::project(std::shared_ptr<GranularParticles> &particles,
         change_position_functor());
 
     iter++;
+  }
+
+  if (octree_check) {
+    check_octree_neighbors(octree_view, _pos_t.addr(), particles->get_mass_ptr(),
+                           num, density, octree_r_max, octree_skin,
+                           "after projection");
   }
 
   // The positions have moved since the tree was built, check that the margin was enough

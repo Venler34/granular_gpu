@@ -96,8 +96,20 @@ public:
 
   // Use a KD-tree instead of the uniform grid to find the granular neighbors in project(). The boundary
   // particles still use the grid. The tree is built over the predicted positions at the start of every project().
-  void set_use_kd_tree(bool use) { _use_kd_tree = use; }
+  void set_use_kd_tree(bool use) {
+    _use_kd_tree = use;
+    if (use)
+      _use_octree = false; // only one search structure at a time
+  }
   bool get_use_kd_tree() const { return _use_kd_tree; }
+  // Same with the octree (Hilbert curve, see Octree.cuh) instead of the KD-tree. The octree is rebuilt at the start
+  // of every project() and shares the skin factor and the debug check with the KD-tree.
+  void set_use_octree(bool use) {
+    _use_octree = use;
+    if (use)
+      _use_kd_tree = false;
+  }
+  bool get_use_octree() const { return _use_octree; }
   // Extra search radius for the tree query as a fraction of the largest particle radius. The tree is built once and
   // the particles keep moving during the projection iterations, the margin covers that movement.
   void set_kd_skin_factor(float factor) { _kd_skin_factor = factor; }
@@ -105,6 +117,8 @@ public:
   // the tree with brute force for a sample of the particles and print the result. Slow, so it only runs every
   // KD_VERIFY_INTERVAL-th step on a limited sample, leave it off normally.
   void set_kd_verify(bool verify) { _kd_verify = verify; }
+  // Same check for the octree
+  void set_octree_verify(bool verify) { _octree_verify = verify; }
 
   void resize(const int size) {
     _buffer_merge_count.resize(size);
@@ -127,6 +141,10 @@ private:
   void check_kd_neighbors(const KDTreeView &tree, const float3 *pos,
                           const float *mass, int num, int density,
                           float r_max, float skin, const char *when);
+  // Same as check_kd_neighbors, for the octree
+  void check_octree_neighbors(const OctreeView &tree, const float3 *pos,
+                              const float *mass, int num, int density,
+                              float r_max, float skin, const char *when);
 
   const int _max_iter;
   const int _blend_factor;
@@ -147,7 +165,9 @@ private:
   // environment to enable, off by default.
   bool _octree_debug = std::getenv("OCTREE_DEBUG") != nullptr;
   bool _use_kd_tree = false;
+  bool _use_octree = false;
   bool _kd_verify = false;
+  bool _octree_verify = false;
   int _kd_verify_step = 0; // counts project() calls, the check only runs on some of them
   float _kd_skin_factor = 1.0f;
   int _particles_merging;

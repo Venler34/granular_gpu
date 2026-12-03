@@ -13,12 +13,12 @@
 // Octree for particle neighbor search, after "Cornerstone: Octree Construction Algorithms for Scalable Particle
 // Simulations" (Keller et al., PASC '23) and github.com/sekelle/octree-miniapp.
 //
-// Construction (one phase per step, phases 1 to 4 are implemented so far):
+// Construction (one phase per step, all phases are implemented):
 //   1. Hilbert keys of the particles, sorted, positions reordered into key order        <- sortParticles()
 //   2. Leaf array ("cornerstone array"): histogram of the keys, split/merge by N_crit, repeat until converged
 //   3. Internal nodes: node keys, level offsets, child offsets, parents
 //   4. Node centers / sizes and the first particle of every leaf
-// Queries then descend from the root, skipping every node whose box is farther than the search radius.
+//   5. Queries descend from the root, skipping every node whose box is farther than the search radius <- octreeRadiusQuery()
 
 // Cubic box the keys are computed in. The octree nodes are cubes of this box, so it has to be a cube.
 struct OctreeBox
@@ -31,6 +31,95 @@ struct OctreeBox
 constexpr uint64_t OCTREE_ROOT_RANGE = 1ull << (3 * HILBERT_BITS);
 // Level of the finest cells, the root is level 0
 constexpr int OCTREE_MAX_LEVEL = HILBERT_BITS;
+
+// =========================================================================
+// Phase 5: device side radius query
+// =========================================================================
+
+// Size of the traversal stack. The query pushes at most the 7 siblings it did not descend into at every level, and
+// there are OCTREE_MAX_LEVEL levels below the root, so this is more than enough.
+constexpr int OCTREE_QUERY_STACK_SIZE = 8 * OCTREE_MAX_LEVEL;
+
+// Squared distance from a point to a cube given by its center and half edge, 0 if the point is inside
+__host__ __device__ inline float octreeDistSqToBox(const float3 &p, const float3 &center, const float half)
+{
+    const float dx = fmaxf(fabsf(p.x - center.x) - half, 0.0f);
+    const float dy = fmaxf(fabsf(p.y - center.y) - half, 0.0f);
+    const float dz = fmaxf(fabsf(p.z - center.z) - half, 0.0f);
+    return dx * dx + dy * dy + dz * dz;
+}
+
+// What a kernel needs to query the finished octree, a plain struct so it can be passed to kernels by value.
+//   centers, half_sizes  box of every node
+//   child_offsets        index of the first child of a node, 0 for a leaf
+//   node_to_leaf         leaf index of a leaf node
+//   layout               first sorted particle of every leaf (leaf + 1 is the end)
+//   sorted_ids           original particle index of every sorted particle
+struct OctreeView
+{
+    const float3 *centers;
+    const float *half_sizes;
+    const int *child_offsets;
+    const int *node_to_leaf;
+    const unsigned int *layout;
+    const int *sorted_ids;
+    int num_nodes;
+};
+
+// Calls visit(particle_id) for every particle stored in a leaf whose box is within radius of center. The ids are the
+// indices in the array the tree was built from. This is a superset of the particles within the radius: the particles
+// themselves are not tested, the caller does that with the positions it wants (they may have moved since the tree was
+// built, so search with a margin). Every particle that was built into the tree at a position within radius of center
+// is guaranteed to be visited, the node boxes are padded for the rounding of the keys.
+// One thread runs one query, depth first with an explicit stack, like the neighbor search of octree-miniapp.
+template <typename Visitor>
+__device__ inline void octreeRadiusQuery(const OctreeView &tree, const float3 center, const float radius,
+                                         Visitor &&visit)
+{
+    if (tree.num_nodes == 0)
+    {
+        return;
+    }
+
+    const float radius_sq = radius * radius;
+    if (octreeDistSqToBox(center, tree.centers[0], tree.half_sizes[0]) > radius_sq)
+    {
+        return;
+    }
+
+    int stack[OCTREE_QUERY_STACK_SIZE];
+    int top = 0;
+    stack[top++] = 0; // root
+
+    while (top > 0)
+    {
+        const int node = stack[--top];
+        const int first_child = tree.child_offsets[node];
+
+        if (first_child == 0)
+        {
+            // leaf: all its particles are neighbor candidates
+            const int leaf = tree.node_to_leaf[node];
+            const unsigned int end = tree.layout[leaf + 1];
+            for (unsigned int k = tree.layout[leaf]; k < end; ++k)
+            {
+                visit(tree.sorted_ids[k]);
+            }
+        }
+        else
+        {
+            // only the children that can contain a neighbor are visited
+            for (int c = 0; c < 8; ++c)
+            {
+                const int child = first_child + c;
+                if (octreeDistSqToBox(center, tree.centers[child], tree.half_sizes[child]) <= radius_sq)
+                {
+                    stack[top++] = child;
+                }
+            }
+        }
+    }
+}
 
 class Octree
 {
@@ -110,6 +199,14 @@ public:
     const float3 *nodeCenters() const { return thrust::raw_pointer_cast(_node_center.data()); }
     const float *nodeHalfSizes() const { return thrust::raw_pointer_cast(_node_half.data()); }
     const unsigned int *layout() const { return thrust::raw_pointer_cast(_layout.data()); }
+
+    // Phase 5. Handle for querying the finished octree on the device with octreeRadiusQuery. Needs all four build
+    // phases of the current step, and is valid until the next time one of them runs.
+    OctreeView view() const
+    {
+        return OctreeView{nodeCenters(), nodeHalfSizes(), childOffsets(), nodeToLeaf(),
+                          layout(),      _sorted_ids.addr(), static_cast<int>(numNodes())};
+    }
 
     // TEMPORARY debug check of phase 4 (slow, copies to the host): the layout matches the counts, the particles of
     // every leaf are inside its box and inside its key range, and the boxes of children are inside their parent's.
