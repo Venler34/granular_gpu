@@ -52,6 +52,7 @@ add_executable(granular_gpu
   src/GranularSystem.cu
   src/Solver.cu
   src/KD_Tree.cu
+  src/Octree.cu
   src/SceneConfig.cpp
   src/ShaderUtility.cpp
 )
