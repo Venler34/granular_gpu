@@ -553,6 +553,9 @@ void Solver::project(std::shared_ptr<GranularParticles> &particles,
     NVTX_RANGE("Octree build (debug)");
     _octree.sortParticles(_pos_t.addr(), num);
     _octree.validateSort(_pos_t.addr());
+    const int octree_rounds = _octree.buildLeaves();
+    printf("Octree: %d rounds, %u leaves\n", octree_rounds, _octree.numLeaves());
+    _octree.validateLeaves();
   }
 
   // One evaluation of the position corrections, with the grid or with the tree
